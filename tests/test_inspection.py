@@ -77,6 +77,24 @@ def test_inspect_reassesses_without_kinematics_and_preserves_other_gates(
     assert (tmp_path / "new.svg").read_text().count("<circle ") == 25
 
 
+def test_inspect_encodes_one_summary_for_report_and_stdout(
+    measured, tmp_path, monkeypatch, capsys
+):
+    encoded = []
+    iterencode = json.JSONEncoder.iterencode
+
+    def record_encoding(encoder, data, *args, **kwargs):
+        encoded.append(data)
+        return iterencode(encoder, data, *args, **kwargs)
+
+    monkeypatch.setattr(json.JSONEncoder, "iterencode", record_encoding)
+    report = tmp_path / "summary.json"
+    main(["inspect", str(measured[0]), "--report", str(report)])
+    output = capsys.readouterr().out
+    assert output == report.read_text(encoding="utf-8")
+    assert encoded == [json.loads(output)]
+
+
 def test_inspect_plots_legacy_grid_from_recorded_coordinates(tmp_path):
     from workspace_analyzer.plane_plot import plane_svg
 

@@ -32,8 +32,14 @@ def atomic_open(path, *, mode="wb", encoding=None):
 
 
 def atomic_write_text(path, content):
+    atomic_write_chunks(path, (content,))
+
+
+def atomic_write_chunks(path, chunks):
+    """Replace a UTF-8 file after every chunk has been written successfully."""
     with atomic_open(path, mode="w", encoding="utf-8") as stream:
-        stream.write(content)
+        for chunk in chunks:
+            stream.write(chunk)
 
 
 def iter_json_chunks(data):
@@ -48,6 +54,4 @@ def iter_json_chunks(data):
 
 def atomic_write_json(path, data):
     """Stream a strict, indented JSON document before replacing the destination."""
-    with atomic_open(path, mode="w", encoding="utf-8") as stream:
-        for chunk in iter_json_chunks(data):
-            stream.write(chunk)
+    atomic_write_chunks(path, iter_json_chunks(data))

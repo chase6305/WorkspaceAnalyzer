@@ -4,7 +4,7 @@ from html import escape
 
 import numpy as np
 
-from ._atomic import atomic_open
+from ._atomic import atomic_write_chunks
 from ._validation import require_integer
 
 _PREVIEW_BLOCK_SIZE = 65_536
@@ -217,6 +217,4 @@ def plane_svg(result, *, max_points=None):
 
 def save_plane_svg(result, path):
     """Atomically stream every measured target to a UTF-8 SVG file."""
-    with atomic_open(path, mode="w", encoding="utf-8") as stream:
-        for chunk in _plane_svg_chunks(result):
-            stream.write(chunk)
+    atomic_write_chunks(path, _plane_svg_chunks(result))

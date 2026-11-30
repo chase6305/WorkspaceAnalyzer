@@ -1,8 +1,10 @@
 """Replace artifacts only after their complete new contents are written."""
 
+import json
 import os
 import tempfile
 from contextlib import contextmanager
+from itertools import islice
 from pathlib import Path
 
 
@@ -32,3 +34,19 @@ def atomic_open(path, *, mode="wb", encoding=None):
 def atomic_write_text(path, content):
     with atomic_open(path, mode="w", encoding="utf-8") as stream:
         stream.write(content)
+
+
+def write_json(stream, data):
+    """Write strict, indented JSON followed by a newline."""
+    chunks = json.JSONEncoder(indent=2, allow_nan=False).iterencode(data)
+    # Indented grid reports emit one short token per cell. Group writes without
+    # retaining the complete document or calling the stream for every cell.
+    while batch := list(islice(chunks, 2048)):
+        stream.write("".join(batch))
+    stream.write("\n")
+
+
+def atomic_write_json(path, data):
+    """Stream a strict, indented JSON document before replacing the destination."""
+    with atomic_open(path, mode="w", encoding="utf-8") as stream:
+        write_json(stream, data)

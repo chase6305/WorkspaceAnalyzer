@@ -671,6 +671,47 @@ def test_workspace_starts_visible_and_reset_keeps_initial_pose():
             assert np.isfinite(viewer.server.initial_camera.position).all()
 
 
+def test_camera_frames_uploaded_cloud_with_offset_and_ignores_nonfinite_rows():
+    from workspace_analyzer import AnalysisResult, create_solver
+    from workspace_analyzer.model import _rpy_matrix
+
+    solver = create_solver(URDF, backend="numpy")
+    offset = np.array([3.0, 2.0, -1.0])
+    points = np.array([[4, 7, 3], [-2, 5, 1], [np.nan, 9, 9]], dtype=float)
+    result = AnalysisResult(points, np.zeros((len(points), solver.dof)), None, {})
+    with ViserWorkspace(
+        solver, port=_free_port(), load_robot_visuals=False, scene_offset=offset
+    ) as viewer:
+        display = _rpy_matrix([0.1, -0.3, 0.7])
+        display[:3, 3] = [1, 0, -1]
+        viewer._display_base_transform = display
+        robot = viewer._framing_points()
+        viewer.add_workspace(result)
+        expected = np.vstack(
+            (robot, points[:2] @ display[:3, :3].T + display[:3, 3] + offset)
+        )
+        # The caller can reuse its measurement arrays after uploading the cloud.
+        points[:] = np.nan
+        with ViserWorkspace(
+            solver,
+            server=viewer.server,
+            label="peer",
+            workspace_root="/peer_workspace",
+            scene_offset=(-10, 0, 0),
+            load_robot_visuals=False,
+        ) as peer:
+            expected = np.vstack((expected, peer._framing_points()))
+            viewer.frame_view((peer,))
+            center = (expected.min(axis=0) + expected.max(axis=0)) * 0.5
+            np.testing.assert_allclose(
+                viewer.server.initial_camera.look_at, center, atol=1e-6
+            )
+        viewer._workspace_root.visible = False
+        np.testing.assert_allclose(viewer._framing_points(), robot)
+        viewer.add_workspace(result, visible=True)
+        np.testing.assert_allclose(viewer._framing_points(), robot)
+
+
 def test_plane_controls_compute_export_and_change_orientation(tmp_path):
     from workspace_analyzer import AnalysisResult, PlaneConfig
 
@@ -776,6 +817,7 @@ def test_plane_random_sampling_plot_and_download(tmp_path):
             PlaneConfig(span=0.4, resolution=3),
             ReachabilityConfig(restarts=1, rescue_restarts=0),
             plot=tmp_path / "plane.svg",
+            report=tmp_path / "plane.json",
         )
         panel = viewer.plane_panel
         panel.sampling_method.value = "random"
@@ -797,6 +839,11 @@ def test_plane_random_sampling_plot_and_download(tmp_path):
         )
         panel.download(SimpleNamespace(client=client), "svg")
         assert downloads == [("plane.svg", expected.encode())]
+        panel.download(SimpleNamespace(client=client), "json")
+        assert downloads[-1] == (
+            "plane.json",
+            (tmp_path / "plane.json").read_text().encode(),
+        )
         panel.sampling_method.value = "grid"
         panel.compute()
         viewer._analysis_thread.join(timeout=10)

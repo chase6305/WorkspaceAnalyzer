@@ -121,6 +121,7 @@ class ViserWorkspace:
             self._unreachable_opacity = 0.18
             self._workspace_result = None
             self._workspace_indices = None
+            self._workspace_bounds = None
             self._add_controls()
             self.visual_count = 0
             if load_robot_visuals:
@@ -142,12 +143,8 @@ class ViserWorkspace:
             self._display_base_transform,
             np.array([_numpy(pose)[:3, 3] for pose in poses.values()]),
         )
-        if self._workspace_result is not None and self._workspace_root.visible:
-            cloud = _transform_points(
-                self._display_base_transform,
-                self._workspace_result.points[self._workspace_indices],
-            )
-            points = np.vstack((points, cloud))
+        if self._workspace_bounds is not None and self._workspace_root.visible:
+            points = np.vstack((points, self._workspace_bounds))
         preview = self._handles.get("plane_preview")
         if preview is not None and preview.visible:
             points = np.vstack((points, np.asarray(preview.points).reshape(-1, 3)))
@@ -787,21 +784,31 @@ class ViserWorkspace:
                 and threading.current_thread() is not self._analysis_thread
             ):
                 self._analysis_cancel.set()
-            indices = _display_indices(len(result.points), max_points)
             is_plane = result.reachable is not None and "plane_scan" in result.metadata
             if is_plane:
                 quality = (result.metrics or {}).get("quality_pass", result.reachable)
-                if max_points >= 3:
-                    from .plane_plot import _preview_indices
+            if len(result.points) <= max_points:
+                indices = slice(None)
+            elif is_plane and max_points >= 3:
+                from .plane_plot import _preview_indices
 
-                    indices = _preview_indices(result.reachable, quality, max_points)
-            points = np.asarray(result.points[indices], dtype=np.float32)
-            points = _transform_points(self._display_base_transform, points).astype(
-                np.float32
-            )
+                indices = _preview_indices(result.reachable, quality, max_points)
+            else:
+                indices = _display_indices(len(result.points), max_points)
+            points = _transform_points(
+                self._display_base_transform, result.points[indices]
+            ).astype(np.float32, copy=False)
             first_workspace = self._workspace_result is None
             self._workspace_result = result
             self._workspace_indices = indices
+            # Camera framing only needs the extrema of the uploaded coordinates.
+            finite = np.isfinite(points).all(axis=1)
+            finite_points = points if finite.all() else points[finite]
+            self._workspace_bounds = (
+                (finite_points.min(axis=0), finite_points.max(axis=0))
+                if len(finite_points)
+                else None
+            )
             if visible is not None or first_workspace:
                 # Show the first workspace by default. Recompute preserves toggles.
                 show = True if visible is None else bool(visible)
@@ -828,14 +835,15 @@ class ViserWorkspace:
                     # Discrete planar samples need no translucent volume rendering.
                     # Point clouds also avoid splat sorting artifacts on software WebGL.
                     quality = np.asarray(quality[indices], dtype=bool)
-                    colors = np.tile([206, 70, 83], (len(points), 1))
+                    colors = np.empty((len(points), 3), dtype=np.uint8)
+                    colors[:] = [206, 70, 83]
                     colors[reachable] = [217, 155, 24]
                     colors[reachable & quality] = [22, 132, 106]
                     self._handles["workspace_cloud"] = (
                         self.server.scene.add_point_cloud(
                             self.workspace_root + "/points",
                             points=points,
-                            colors=colors.astype(np.uint8),
+                            colors=colors,
                             point_size=point_size,
                             point_shape="circle",
                             precision="float32",
@@ -847,17 +855,22 @@ class ViserWorkspace:
                     )
                 else:
                     self._add_reachability_splats(points, reachable)
-                rate = 100.0 * float(np.mean(result.reachable))
+                solved_count = np.count_nonzero(result.reachable)
+                rate = (
+                    100.0 * solved_count / len(result.points)
+                    if len(result.points)
+                    else float("nan")
+                )
                 panel = self._handles.get("workspace_info")
                 content = (
                     "### Cartesian reachability\n"
                     f"- Targets: **{len(result.points):,}**\n"
-                    f"- Reachable: **{np.count_nonzero(result.reachable):,}** "
+                    f"- Reachable: **{solved_count:,}** "
                     f"(**{rate:.1f}%**)\n"
                     f"{legend}"
                 )
-                if len(indices) < len(result.points):
-                    content += f"\n- Displaying **{len(indices):,}** sampled targets"
+                if len(points) < len(result.points):
+                    content += f"\n- Displaying **{len(points):,}** sampled targets"
                 assessment = result.metadata.get("assessment")
                 if assessment is not None:
                     content += (
@@ -1389,7 +1402,9 @@ def _display_indices(count: int, max_points: int) -> np.ndarray:
 
 
 def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
-    return points @ transform[:3, :3].T + transform[:3, 3]
+    rotated = points @ transform[:3, :3].T
+    rotated += transform[:3, 3]
+    return rotated
 
 
 def _wxyz(rotation):

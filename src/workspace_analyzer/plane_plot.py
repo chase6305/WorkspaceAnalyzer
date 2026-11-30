@@ -4,60 +4,128 @@ from html import escape
 
 import numpy as np
 
-from ._atomic import atomic_write_text
+from ._atomic import atomic_open
 from ._validation import require_integer
+
+_PREVIEW_BLOCK_SIZE = 65_536
 
 
 def _preview_indices(reachable, quality, max_points):
-    """Retain each outcome category when limiting a browser preview."""
+    """Keep evenly spaced members of each outcome using bounded index buffers."""
     count = len(reachable)
     if max_points is None:
         return np.arange(count)
     require_integer(max_points, "max_points", minimum=3)
+    max_points = int(max_points)
     if count <= max_points:
         return np.arange(count)
-    groups = [
-        np.flatnonzero(mask)
-        for mask in (
-            reachable & quality,
-            reachable & ~quality,
-            ~reachable,
-        )
-        if np.any(mask)
-    ]
-    # Reserve one point per present category; distribute the rest by population.
-    remaining = max_points - len(groups)
-    capacity = np.array([len(group) - 1 for group in groups])
-    shares = remaining * capacity / capacity.sum()
+
+    # Count each outcome per block. Its cumulative counts map a rank within an
+    # outcome to an input block without storing an index for every target.
+    blocks = range(0, count, _PREVIEW_BLOCK_SIZE)
+    counts = np.empty((len(blocks), 3), dtype=np.intp)
+    for block, start in enumerate(blocks):
+        rows = slice(start, start + _PREVIEW_BLOCK_SIZE)
+        solved = reachable[rows]
+        solved_count = np.count_nonzero(solved)
+        accepted = np.count_nonzero(np.logical_and(solved, quality[rows]))
+        counts[block] = accepted, solved_count - accepted, len(solved) - solved_count
+    ends = counts.cumsum(axis=0)
+    totals = ends[-1]
+    present = np.flatnonzero(totals)
+    if len(present) == 1:
+        return np.linspace(0, count - 1, max_points, dtype=int)
+
+    # Reserve one point per category, then allocate by remaining population.
+    remaining = max_points - len(present)
+    capacity = totals[present] - 1
+    shares = float(remaining) * capacity / capacity.sum()
     allocation = np.floor(shares).astype(int)
     extra = remaining - allocation.sum()
     allocation[np.argsort(-(shares - allocation), kind="stable")[:extra]] += 1
-    return np.sort(
-        np.concatenate(
-            [
-                group[np.linspace(0, len(group) - 1, int(amount) + 1, dtype=int)]
-                for group, amount in zip(groups, allocation, strict=True)
-            ]
+
+    selected = []
+    for category, amount in zip(present, allocation, strict=True):
+        ranks = np.linspace(0, totals[category] - 1, int(amount) + 1, dtype=int)
+        # For each block, locate the ranks that fall before its cumulative end.
+        stops = np.searchsorted(ranks, ends[:, category])
+        first = 0
+        for block, stop in enumerate(stops):
+            if first == stop:
+                continue
+            start = blocks[block]
+            rows = slice(start, start + _PREVIEW_BLOCK_SIZE)
+            solved = reachable[rows]
+            if category == 0:
+                mask = np.logical_and(solved, quality[rows])
+            elif category == 1:
+                mask = np.logical_and(solved, np.logical_not(quality[rows]))
+            else:
+                mask = np.logical_not(solved)
+            preceding = ends[block, category] - counts[block, category]
+            selected.append(start + np.flatnonzero(mask)[ranks[first:stop] - preceding])
+            first = stop
+    indices = np.concatenate(selected)
+    indices.sort()
+    return indices
+
+
+def _plot_bounds(report, axes):
+    if "sampling_bounds_m" in report:
+        bounds = np.asarray(report["sampling_bounds_m"])
+        if bounds.shape != (3, 2):
+            raise ValueError("sampling_bounds_m must contain three axis intervals")
+        bounds = bounds[axes]
+    else:
+        # Early version-1 grid archives recorded the inclusive row/column
+        # coordinates in the sampling frame, before sampling_bounds_m existed.
+        endpoints = []
+        for key in ("row_coordinates_m", "column_coordinates_m"):
+            values = report.get(key)
+            if not isinstance(values, (list, tuple)) or len(values) < 2:
+                raise ValueError(f"plane plot requires sampling_bounds_m or grid {key}")
+            endpoints.append((values[0], values[-1]))
+        bounds = np.asarray(endpoints)
+    if bounds.shape != (2, 2) or bounds.dtype.kind not in "iuf":
+        raise ValueError("plane plot bounds must be finite increasing intervals")
+    # Promote before subtracting integer endpoints, then verify that distinct
+    # endpoints remain distinguishable at the plot's coordinate precision.
+    bounds = bounds.astype(np.result_type(bounds, np.float64), copy=False)
+    if not np.isfinite(bounds).all() or np.any(bounds[:, 0] >= bounds[:, 1]):
+        raise ValueError(
+            "plot bounds must be finite increasing intervals at plotting precision"
         )
-    )
+    return bounds
 
 
-def plane_svg(result, *, max_points=None):
-    """Plot all measured targets, or a labeled, category-preserving preview."""
+_SVG_CHUNK_SIZE = 1024
+
+
+def _plane_svg_chunks(result, *, max_points=None):
+    """Yield the header, bounded batches of circles, and axis labels."""
     report = result.metadata["plane_scan"]
     axes = ["xyz".index(report[name]) for name in ("row_axis", "column_axis")]
     transform = np.asarray(report["base_from_plane_frame"])
-    reachable = np.asarray(result.reachable, dtype=bool)
-    quality = np.asarray(
-        (result.metrics or {}).get("quality_pass", reachable), dtype=bool
+    reachable = result.reachable
+    quality = (result.metrics or {}).get("quality_pass", reachable)
+    indices = (
+        range(len(result.points))
+        if max_points is None
+        else _preview_indices(reachable, quality, max_points)
     )
-    indices = _preview_indices(reachable, quality, max_points)
-    local = (result.points[indices] - transform[:3, 3]) @ transform[:3, :3]
     truncated = len(indices) < len(result.points)
     height = 594 if truncated else 570
-    bounds = np.asarray(report["sampling_bounds_m"])[axes]
+    lower, upper = _plot_bounds(report, axes).T
+    with np.errstate(over="ignore"):
+        span = upper - lower
+    scale = None
+    origin = lower
+    if np.isinf(span).any():
+        # Half-scale only axes spanning more than the largest finite number.
+        scale = np.where(np.isinf(span), 0.5, 1.0)
+        origin = lower * scale
+        span = upper * scale - origin
     plot_x, plot_y, size = 64, 56, 420
-    uv = (local[:, axes] - bounds[:, 0]) / (bounds[:, 1] - bounds[:, 0])
     header = f"{report['plane'].upper()} · {report['coordinate_frame']}"
     if any(report.get("frame_rpy_rad", ())):
         header += " · rotated frame"
@@ -73,32 +141,45 @@ def plane_svg(result, *, max_points=None):
         f'<rect x="{plot_x}" y="{plot_y}" width="{size}" height="{size}" '
         'fill="#f3f5f7" stroke="#aab4c2"/>',
     ]
-    radius = max(1.2, min(5.5, size / max(np.sqrt(len(local)), 2) * 0.18))
-    for displayed, (index, (u, v)) in enumerate(zip(indices, uv, strict=True)):
-        solved = bool(result.reachable[index])
-        accepted = solved and bool(quality[index])
-        color = "#16846a" if accepted else "#d99b18" if solved else "#ce4653"
-        state = (
-            "quality accepted"
-            if accepted
-            else "below quality gates"
-            if solved
-            else "IK not solved"
-        )
-        title = (
-            f"Target {index}: {local[displayed, axes[0]]:.6g}, "
-            f"{local[displayed, axes[1]]:.6g} m; {state}; "
-            f"residual {result.residual[index]:.4g}"
-        )
-        lines.append(
-            f'<circle data-target-index="{index}" cx="{plot_x + u * size:.3f}" '
-            f'cy="{plot_y + (1 - v) * size:.3f}" '
-            f'r="{radius:.3f}" '
-            f'fill="{color}"><title>{escape(title)}</title></circle>'
-        )
+    yield "\n".join(lines) + "\n"
+    radius = max(1.2, min(5.5, size / max(np.sqrt(len(indices)), 2) * 0.18))
+    radius_text = f"{radius:.3f}"
+    for start in range(0, len(indices), _SVG_CHUNK_SIZE):
+        batch = slice(start, start + _SVG_CHUNK_SIZE)
+        rows = indices[batch]
+        points = result.points[batch] if max_points is None else result.points[rows]
+        local = ((points - transform[:3, 3]) @ transform[:3, :3])[:, axes]
+        coordinates = local if scale is None else local * scale
+        uv = (coordinates - origin) / span
+        lines = []
+        local_x, local_y = local.T
+        scaled_x, scaled_y = uv.T
+        for index, x, y, u, v in zip(
+            rows, local_x, local_y, scaled_x, scaled_y, strict=True
+        ):
+            if not reachable[index]:
+                color, state = "#ce4653", "IK not solved"
+            elif quality[index]:
+                color, state = "#16846a", "quality accepted"
+            else:
+                color, state = "#d99b18", "below quality gates"
+            title = (
+                f"Target {index}: {x:.6g}, {y:.6g} m; {state}; "
+                f"residual {result.residual[index]:.4g}"
+            )
+            lines.append(
+                f'<circle data-target-index="{index}" cx="{plot_x + u * size:.3f}" '
+                f'cy="{plot_y + (1 - v) * size:.3f}" '
+                f'r="{radius_text}" '
+                f'fill="{color}"><title>{escape(title)}</title></circle>'
+            )
+        yield "\n".join(lines) + "\n"
+    lines = []
     for fraction in (0, 0.25, 0.5, 0.75, 1):
-        x = bounds[0, 0] + fraction * (bounds[0, 1] - bounds[0, 0])
-        y = bounds[1, 0] + fraction * (bounds[1, 1] - bounds[1, 0])
+        if scale is None:
+            x, y = lower + fraction * span
+        else:
+            x, y = (1 - fraction) * lower + fraction * upper
         lines.append(
             f'<text x="{plot_x + fraction * size:.1f}" y="494" text-anchor="middle">'
             f"{x:.3g}</text>"
@@ -126,8 +207,16 @@ def plane_svg(result, *, max_points=None):
             "targets; download SVG for all.</text>"
         )
     lines.append("</g></svg>")
-    return "\n".join(lines)
+    yield "\n".join(lines)
+
+
+def plane_svg(result, *, max_points=None):
+    """Plot all measured targets, or a labeled, category-preserving preview."""
+    return "".join(_plane_svg_chunks(result, max_points=max_points))
 
 
 def save_plane_svg(result, path):
-    atomic_write_text(path, plane_svg(result))
+    """Atomically stream every measured target to a UTF-8 SVG file."""
+    with atomic_open(path, mode="w", encoding="utf-8") as stream:
+        for chunk in _plane_svg_chunks(result):
+            stream.write(chunk)

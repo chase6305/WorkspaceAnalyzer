@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import io
 import tempfile
 import threading
 from dataclasses import replace
@@ -11,10 +11,11 @@ from pathlib import Path
 import numpy as np
 
 from ._arrays import as_numpy as _numpy
+from ._atomic import write_json
 from ._cancellation import AnalysisCancelled
 from ._output_paths import validate_output_paths
 from .plane import PlaneConfig, analyze_plane, plane_frame
-from .plane_plot import plane_svg
+from .plane_plot import _plane_svg_chunks, plane_svg
 from .reachability import ReachabilityConfig
 from .result_export import save_result_artifacts
 from .sampling import SamplingConfig, SamplingStrategy
@@ -525,13 +526,17 @@ class PlaneReachabilityPanel:
             result = self.result
         if result is None or event.client is None:
             return
-        if extension == "json":
-            content = (
-                json.dumps(result.metadata["plane_scan"], indent=2, allow_nan=False)
-                + "\n"
-            ).encode()
-        elif extension == "svg":
-            content = plane_svg(result).encode("utf-8")
+        if extension in ("json", "svg"):
+            # Viser takes one bytes payload. Encode into that buffer as the
+            # report is written, keeping a full Unicode document out of memory.
+            buffer = io.BytesIO()
+            with io.TextIOWrapper(buffer, encoding="utf-8", newline="\n") as stream:
+                if extension == "json":
+                    write_json(stream, result.metadata["plane_scan"])
+                else:
+                    stream.writelines(_plane_svg_chunks(result))
+                stream.flush()
+                content = buffer.getvalue()
         else:
             with tempfile.TemporaryDirectory(prefix="workspace-plane-") as directory:
                 path = Path(directory) / "plane.npz"

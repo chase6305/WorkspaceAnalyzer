@@ -1,8 +1,6 @@
 """Shared summaries and independent, atomic exports of measured results."""
 
-import json
-
-from ._atomic import atomic_write_text
+from ._atomic import atomic_write_json
 from .plane_plot import save_plane_svg
 
 
@@ -40,7 +38,7 @@ def save_result_artifacts(result, paths, *, report_format="summary"):
             data = result.metadata["plane_scan"]
         else:
             data = result.metadata
-        atomic_write_text(path, json.dumps(data, indent=2, allow_nan=False) + "\n")
+        atomic_write_json(path, data)
 
     writers = {
         "npz": result.save,

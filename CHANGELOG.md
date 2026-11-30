@@ -6,6 +6,11 @@ All notable changes to WorkspaceAnalyzer are documented here. The project follow
 
 ### Fixed
 
+- Reduce peak memory for large plane scans by validating poses in batches,
+  streaming full SVG and JSON files, and limiting preview index allocations.
+  Offline SVG export can also read the row and column coordinates in older
+  version-1 grid archives.
+
 - Share configurable Marvin/W1 asset discovery across robot demos, replacing
   machine-specific paths with HUMANOID_ASSETS or a sibling checkout. Add a
   real-asset test target covering both Marvin arms and four trajectory shapes.

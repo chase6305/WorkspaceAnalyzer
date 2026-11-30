@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 
 import numpy as np
 
 from ._arrays import as_numpy as _numpy
-from ._atomic import atomic_write_text
+from ._atomic import atomic_write_json
 from ._cancellation import check_cancelled
 from ._validation import require_integer
 from .model import _rpy_matrix
@@ -80,12 +79,14 @@ class PlaneConfig:
     def points(self):
         if self.sampling is not None:
             return sample(self.bounds, self.sampling, allow_fixed=True)
-        u, v, _ = PLANE_AXES[self.plane]
+        u, v, normal = PLANE_AXES[self.plane]
         values = np.linspace(-self.span / 2, self.span / 2, self.resolution)
-        points = np.tile(self.effective_center, (self.resolution**2, 1))
-        points[:, u] += np.repeat(values, self.resolution)
-        points[:, v] += np.tile(values, self.resolution)
-        return points
+        center = self.effective_center
+        grid = np.empty((self.resolution, self.resolution, 3), dtype=center.dtype)
+        grid[..., u] = center[u] + values[:, None]
+        grid[..., v] = center[v] + values
+        grid[..., normal] = center[normal]
+        return grid.reshape(-1, 3)
 
     @property
     def num_samples(self):
@@ -144,11 +145,10 @@ def analyze_plane(
     check_cancelled(cancel_event)
     config = config or ReachabilityConfig()
     frame_name, transform = plane_frame(solver, plane.frame, plane.frame_rpy)
-    points = plane.points()
     targets = np.broadcast_to(
-        _rpy_matrix(np.asarray(plane.rpy)), (len(points), 4, 4)
+        _rpy_matrix(np.asarray(plane.rpy)), (plane.num_samples, 4, 4)
     ).copy()
-    targets[:, :3, 3] = points
+    targets[:, :3, 3] = plane.points()
     result = analyze_targets(
         solver,
         targets,
@@ -192,7 +192,7 @@ def analyze_plane(
         "target_rpy_rad": list(plane.rpy),
         "task": "position_only" if config.position_only else "fixed_orientation",
         "reachable": int(result.reachable.sum()),
-        "samples": len(points),
+        "samples": len(result.points),
         "success_rate": float(result.reachable.mean()),
         "row_axis": "xyz"[u],
         "column_axis": "xyz"[v],
@@ -224,7 +224,4 @@ def analyze_plane(
 
 
 def save_plane_report(result, path):
-    atomic_write_text(
-        path,
-        json.dumps(result.metadata["plane_scan"], indent=2, allow_nan=False) + "\n",
-    )
+    atomic_write_json(path, result.metadata["plane_scan"])

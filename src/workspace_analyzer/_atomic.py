@@ -36,17 +36,18 @@ def atomic_write_text(path, content):
         stream.write(content)
 
 
-def write_json(stream, data):
-    """Write strict, indented JSON followed by a newline."""
+def iter_json_chunks(data):
+    """Encode strict, indented JSON in batches, including the trailing newline."""
     chunks = json.JSONEncoder(indent=2, allow_nan=False).iterencode(data)
     # Indented grid reports emit one short token per cell. Group writes without
     # retaining the complete document or calling the stream for every cell.
     while batch := list(islice(chunks, 2048)):
-        stream.write("".join(batch))
-    stream.write("\n")
+        yield "".join(batch)
+    yield "\n"
 
 
 def atomic_write_json(path, data):
     """Stream a strict, indented JSON document before replacing the destination."""
     with atomic_open(path, mode="w", encoding="utf-8") as stream:
-        write_json(stream, data)
+        for chunk in iter_json_chunks(data):
+            stream.write(chunk)

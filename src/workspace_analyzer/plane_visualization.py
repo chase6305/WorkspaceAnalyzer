@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from ._arrays import as_numpy as _numpy
-from ._atomic import write_json
+from ._atomic import iter_json_chunks
 from ._cancellation import AnalysisCancelled
 from ._output_paths import validate_output_paths
 from .plane import PlaneConfig, analyze_plane, plane_frame
@@ -529,13 +529,13 @@ class PlaneReachabilityPanel:
         if extension in ("json", "svg"):
             # Viser takes one bytes payload. Encode into that buffer as the
             # report is written, keeping a full Unicode document out of memory.
-            buffer = io.BytesIO()
-            with io.TextIOWrapper(buffer, encoding="utf-8", newline="\n") as stream:
-                if extension == "json":
-                    write_json(stream, result.metadata["plane_scan"])
-                else:
-                    stream.writelines(_plane_svg_chunks(result))
-                stream.flush()
+            chunks = (
+                iter_json_chunks(result.metadata["plane_scan"])
+                if extension == "json"
+                else _plane_svg_chunks(result)
+            )
+            with io.BytesIO() as buffer:
+                buffer.writelines(chunk.encode("utf-8") for chunk in chunks)
                 content = buffer.getvalue()
         else:
             with tempfile.TemporaryDirectory(prefix="workspace-plane-") as directory:

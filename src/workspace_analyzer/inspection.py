@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import json
+import sys
 from pathlib import Path
 
+from ._atomic import iter_json_chunks
 from ._output_paths import validate_output_paths
 from .acceptance import AcceptanceConfig, add_acceptance_arguments, reassess_acceptance
 from .analyzer import AnalysisResult
@@ -104,11 +105,14 @@ def main(argv=None):
         # File diagnostics do not depend on encoding the terminal summary.
         saved, errors = save_result_artifacts(result, paths)
         try:
-            text = json.dumps(result_summary(result), indent=2, allow_nan=False)
+            # Validate the whole document before writing anything to stdout.
+            # Keep encoded batches instead of one Python string per grid cell.
+            chunks = list(iter_json_chunks(result_summary(result)))
         except (TypeError, ValueError) as exc:
             errors["summary"] = str(exc)
         else:
-            print(text)
+            for chunk in chunks:
+                sys.stdout.write(chunk)
         if errors:
             details = "; ".join(
                 f"{paths.get(kind, kind)}: {error}" for kind, error in errors.items()

@@ -211,7 +211,9 @@ def test_inspect_summary_encoding_failure_keeps_other_diagnostics(
     measured, tmp_path, capsys
 ):
     source, result = measured
-    result.metadata["external_measurement"] = float("nan")
+    # Place the invalid measurement after several encoder batches. stdout
+    # must remain empty even when earlier batches could be written successfully.
+    result.metadata["external_measurements"] = [0] * 5000 + [float("nan")]
     result.save(source)
     output, report, plot = (
         tmp_path / "diagnostics.npz",

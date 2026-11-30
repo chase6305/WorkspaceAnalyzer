@@ -194,6 +194,8 @@ workspace-analyzer inspect outputs/tilted.npz \
 `--reset-quality-gates` 也不清除整体验收要求。已保存的验收要求格式无效时退出 2，
 可用 `--reset-acceptance` 显式丢弃后重新设定。
 NPZ 保存逐点数据，JSON 保存完整元数据摘要；SVG 仅支持 plane 结果。
+早期 v1 规则网格档案保存了行列坐标。对于缺少 `sampling_bounds_m` 的这类档案，
+`inspect --plot` 使用记录的行列端点恢复绘图范围。
 单个导出发生写入错误时仍尝试其他导出，退出 2 并列出成功路径。
 
 大规模平面在浏览器的二维图最多显示 5,000 个样本，按分类保留代表点，

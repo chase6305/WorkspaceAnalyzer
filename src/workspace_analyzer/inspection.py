@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import json
+import sys
+from functools import cache
 from pathlib import Path
 
+from ._atomic import atomic_write_chunks, iter_json_chunks
 from ._output_paths import validate_output_paths
 from .acceptance import AcceptanceConfig, add_acceptance_arguments, reassess_acceptance
 from .analyzer import AnalysisResult
@@ -101,14 +103,25 @@ def main(argv=None):
             )
             if path is not None
         }
-        # File diagnostics do not depend on encoding the terminal summary.
-        saved, errors = save_result_artifacts(result, paths)
+
+        @cache
+        def summary_chunks():
+            # Validate before publishing. The report and stdout share these
+            # chunks even if another process later replaces the report file.
+            return tuple(iter_json_chunks(result_summary(result)))
+
+        saved, errors = save_result_artifacts(
+            result,
+            paths,
+            report_writer=lambda path: atomic_write_chunks(path, summary_chunks()),
+        )
         try:
-            text = json.dumps(result_summary(result), indent=2, allow_nan=False)
+            chunks = summary_chunks()
         except (TypeError, ValueError) as exc:
             errors["summary"] = str(exc)
         else:
-            print(text)
+            for chunk in chunks:
+                sys.stdout.write(chunk)
         if errors:
             details = "; ".join(
                 f"{paths.get(kind, kind)}: {error}" for kind, error in errors.items()

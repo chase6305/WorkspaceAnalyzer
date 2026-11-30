@@ -30,6 +30,7 @@ _QUALITY_METRICS = (
     "condition_number",
     "joint_limit_margin",
 )
+_POSE_BLOCK_SIZE = 8192
 
 
 @dataclass(frozen=True)
@@ -116,8 +117,9 @@ def analyze_targets(
     if not config.position_only and not poses:
         raise ValueError("full-pose assessment requires (N, 4, 4) targets")
     if poses:
-        _validate_homogeneous_rows(targets, "numpy")
-        _validate_rotation_matrices(targets[:, :3, :3], "numpy")
+        for block in _pose_blocks(targets, cancel_event):
+            _validate_homogeneous_rows(block, "numpy")
+            _validate_rotation_matrices(block[:, :3, :3], "numpy")
     transform = _real_array(
         np.eye(4) if base_from_targets is None else base_from_targets,
         "base_from_targets",
@@ -128,13 +130,15 @@ def analyze_targets(
     _validate_homogeneous_rows(transform[None], "numpy")
     _validate_rotation_matrices(transform[None, :3, :3], "numpy")
     count = len(targets)
-    task_weights = _real_array(
-        np.ones(count) if weights is None else weights, "weights", dtype=float
+    task_weights = (
+        np.ones(count)
+        if weights is None
+        else _real_array(weights, "weights", dtype=float)
     )
     if (
         task_weights.shape != (count,)
-        or np.any(task_weights < 0)
-        or not np.any(task_weights > 0)
+        or task_weights.min() < 0
+        or task_weights.max() <= 0
     ):
         raise ValueError(
             "weights must have shape (N,), be non-negative, "
@@ -180,13 +184,18 @@ def analyze_targets(
                 check_cancelled(cancel_event)
                 return cached
     if poses:
-        targets = transform @ targets
+        # The validated snapshot already owns the result storage. Transform it
+        # only after hashing the original measurements for cache lookup.
+        for block in _pose_blocks(targets, cancel_event):
+            block[:] = transform @ block
+            if not np.isfinite(block).all():
+                raise ValueError("transformed targets must be finite")
         points = targets[:, :3, 3].copy()
     else:
         targets = targets @ transform[:3, :3].T + transform[:3, 3]
+        if not _all_finite(targets):
+            raise ValueError("transformed targets must be finite")
         points = targets
-    if not np.isfinite(targets).all():
-        raise ValueError("transformed targets must be finite")
     joints = np.empty((count, solver.dof), dtype=solver.config.dtype)
     reachable = np.empty(count, dtype=bool)
     residual = np.empty(count, dtype=solver.config.dtype)
@@ -508,13 +517,30 @@ def _assessment_summary(reachable, metrics, task_weights, config):
     }, quality_pass
 
 
+def _pose_blocks(targets, cancel_event):
+    for start in range(0, len(targets), _POSE_BLOCK_SIZE):
+        check_cancelled(cancel_event)
+        yield targets[start : start + _POSE_BLOCK_SIZE]
+
+
+def _all_finite(array):
+    # Extrema propagate NaNs and catch either infinity without a full-size mask.
+    return array.dtype.kind != "f" or (
+        np.isfinite(array.min(initial=0)) and np.isfinite(array.max(initial=0))
+    )
+
+
 def _real_array(value, name, *, dtype):
     array = _numpy(value)
-    if array.dtype.kind not in "iuf" or not np.isfinite(array).all():
+    if array.dtype.kind not in "iuf":
         raise ValueError(f"{name} must contain finite real numeric values")
     with np.errstate(over="ignore", invalid="ignore"):
         converted = np.array(array, dtype=dtype, copy=True, order="C")
-    if not np.isfinite(converted).all():
+    if not _all_finite(converted):
+        # NaNs and infinities survive a floating-point cast. Inspect the
+        # source only when distinguishing an invalid input from cast overflow.
+        if array.dtype == converted.dtype or not _all_finite(array):
+            raise ValueError(f"{name} must contain finite real numeric values")
         raise ValueError(f"{name} must remain finite in {np.dtype(dtype).name}")
     return converted
 

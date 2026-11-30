@@ -404,6 +404,83 @@ def test_real_array_conversion_retains_independent_contiguous_storage():
     np.testing.assert_array_equal(converted, source)
 
 
+@pytest.mark.parametrize("invalid", ["rotation", "row", "transformed_position"])
+def test_last_pose_block_is_checked_before_first_ik(invalid, monkeypatch):
+    from workspace_analyzer import reachability
+
+    monkeypatch.setattr(reachability, "_POSE_BLOCK_SIZE", 2)
+    targets = np.tile(np.eye(4), (5, 1, 1))
+    transform = np.eye(4)
+    if invalid == "rotation":
+        targets[-1, 1, 1] = -1.0
+        expected = "proper orthonormal"
+    elif invalid == "row":
+        targets[-1, 3, 3] = 0.0
+        expected = "homogeneous"
+    else:
+        targets[-1, 0, 3] = transform[0, 3] = np.finfo(float).max
+        expected = "transformed targets must be finite"
+    solver = _solver()
+    monkeypatch.setattr(
+        solver, "inverse", lambda *a, **kw: pytest.fail("unexpected IK")
+    )
+    with np.errstate(over="ignore"), pytest.raises(ValueError, match=expected):
+        WorkspaceAnalyzer(solver).analyze_targets(
+            targets, _config(), base_from_targets=transform
+        )
+
+
+def test_pose_preflight_can_be_cancelled_between_blocks(monkeypatch):
+    from workspace_analyzer import reachability
+
+    monkeypatch.setattr(reachability, "_POSE_BLOCK_SIZE", 2)
+    cancel = threading.Event()
+    checked = []
+    validate = reachability._validate_rotation_matrices
+
+    def cancel_after_validation(rotation, backend):
+        validate(rotation, backend)
+        checked.append(len(rotation))
+        cancel.set()
+
+    monkeypatch.setattr(
+        reachability, "_validate_rotation_matrices", cancel_after_validation
+    )
+    solver = _solver()
+    monkeypatch.setattr(
+        solver, "inverse", lambda *a, **kw: pytest.fail("unexpected IK")
+    )
+    with pytest.raises(AnalysisCancelled):
+        WorkspaceAnalyzer(solver).analyze_targets(
+            np.tile(np.eye(4), (5, 1, 1)), _config(), cancel_event=cancel
+        )
+    assert checked == [2]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_pose_blocks_keep_independent_transformed_measurements(dtype, monkeypatch):
+    from workspace_analyzer import reachability
+
+    monkeypatch.setattr(reachability, "_POSE_BLOCK_SIZE", 2)
+    targets = np.tile(np.eye(4), (10, 1, 1))[::2]
+    targets[:, 1, 3] = np.linspace(-0.3, 0.3, len(targets))
+    transform = np.array(
+        [[0, -1, 0, 0.1], [1, 0, 0, -0.2], [0, 0, 1, 0.45], [0, 0, 0, 1]]
+    )
+    expected = transform.astype(dtype) @ targets.astype(dtype)
+
+    def reuse_inputs(_progress):
+        targets[:] = np.nan
+        transform[:] = 0
+
+    result = WorkspaceAnalyzer(_solver(dtype=dtype)).analyze_targets(
+        targets, _config(), base_from_targets=transform, progress_callback=reuse_inputs
+    )
+    np.testing.assert_array_equal(result.target_poses, expected)
+    np.testing.assert_array_equal(result.points, expected[:, :3, 3])
+    assert not np.shares_memory(result.points, result.target_poses)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_torch_assessment_keeps_solved_configurations_on_device(

@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
@@ -76,6 +77,98 @@ def test_inspect_reassesses_without_kinematics_and_preserves_other_gates(
     assert (tmp_path / "new.svg").read_text().count("<circle ") == 25
 
 
+def test_inspect_encodes_one_summary_for_report_and_stdout(
+    measured, tmp_path, monkeypatch, capsys
+):
+    encoded = []
+    iterencode = json.JSONEncoder.iterencode
+
+    def record_encoding(encoder, data, *args, **kwargs):
+        encoded.append(data)
+        return iterencode(encoder, data, *args, **kwargs)
+
+    monkeypatch.setattr(json.JSONEncoder, "iterencode", record_encoding)
+    report = tmp_path / "summary.json"
+    main(["inspect", str(measured[0]), "--report", str(report)])
+    output = capsys.readouterr().out
+    assert output == report.read_text(encoding="utf-8")
+    assert encoded == [json.loads(output)]
+
+
+def test_inspect_plots_legacy_grid_from_recorded_coordinates(tmp_path):
+    from workspace_analyzer.plane_plot import plane_svg
+
+    solver = create_solver(URDF, backend="numpy")
+    result = analyze_plane(
+        solver,
+        PlaneConfig(plane="yz", center=(0.2, 0.3, -0.4), span=1.5, resolution=3),
+        ReachabilityConfig(restarts=1, rescue_restarts=0),
+    )
+    expected = plane_svg(result)
+    report = result.metadata["plane_scan"]
+    for key in (
+        "sampling_bounds_m",
+        "sampling_strategy",
+        "sampling_seed",
+        "frame_rpy_rad",
+    ):
+        del report[key]
+    source = tmp_path / "legacy.npz"
+    result.save(source)
+    plot = tmp_path / "legacy.svg"
+    main(["inspect", str(source), "--plot", str(plot)])
+    assert plot.read_text(encoding="utf-8") == expected
+    assert "sampling_bounds_m" not in AnalysisResult.load(source).metadata["plane_scan"]
+
+
+@pytest.mark.parametrize("limits", [(-(2**63), 2**63 - 1), (-1e308, 1e308)])
+def test_inspect_extreme_grid_intervals_keep_endpoints_and_midpoint(tmp_path, limits):
+    lower, upper = limits
+    positions = [lower, 0, upper]
+    report = {
+        "plane": "xy",
+        "coordinate_frame": "base",
+        "row_axis": "x",
+        "column_axis": "y",
+        "row_coordinates_m": positions,
+        "column_coordinates_m": positions,
+        "base_from_plane_frame": np.eye(4).tolist(),
+    }
+    result = AnalysisResult(
+        points=np.column_stack((positions, positions, np.zeros(3))),
+        joint_positions=np.zeros((3, 1)),
+        manipulability=None,
+        metadata={"plane_scan": report},
+        reachable=np.ones(3, dtype=bool),
+        residual=np.zeros(3),
+    )
+    source, plot = tmp_path / "wide.npz", tmp_path / "wide.svg"
+    result.save(source)
+    with np.errstate(over="raise", invalid="raise"):
+        main(["inspect", str(source), "--plot", str(plot)])
+    root = ET.fromstring(plot.read_bytes())
+    circles = root.findall(".//{*}circle")
+    assert [float(node.get("cx")) for node in circles] == [64, 274, 484]
+    assert [float(node.get("cy")) for node in circles] == [476, 266, 56]
+    ticks = [float(node.text) for node in root.findall(".//{*}text[@y='494']")]
+    np.testing.assert_allclose(
+        ticks, [lower, lower / 2, 0, upper / 2, upper], rtol=0.005
+    )
+
+
+def test_plane_plot_rejects_integer_bounds_indistinguishable_as_coordinates(measured):
+    from workspace_analyzer.plane_plot import plane_svg
+
+    _, result = measured
+    result.metadata["plane_scan"]["sampling_bounds_m"] = [
+        [2**60, 2**60 + 1],
+        [-1, 1],
+        [0, 0],
+    ]
+    with pytest.raises(ValueError, match="increasing intervals"):
+        plane_svg(result)
+
+
 def test_inspect_reset_gates_is_explicit(measured, capsys):
     path, original = measured
     unchanged = main(["inspect", str(path)])
@@ -136,7 +229,9 @@ def test_inspect_summary_encoding_failure_keeps_other_diagnostics(
     measured, tmp_path, capsys
 ):
     source, result = measured
-    result.metadata["external_measurement"] = float("nan")
+    # Place the invalid measurement after several encoder batches. stdout
+    # must remain empty even when earlier batches could be written successfully.
+    result.metadata["external_measurements"] = [0] * 5000 + [float("nan")]
     result.save(source)
     output, report, plot = (
         tmp_path / "diagnostics.npz",

@@ -1,8 +1,6 @@
 """Shared summaries and independent, atomic exports of measured results."""
 
-import json
-
-from ._atomic import atomic_write_text
+from ._atomic import atomic_write_json
 from .plane_plot import save_plane_svg
 
 
@@ -23,12 +21,14 @@ def result_summary(result):
     }
 
 
-def save_result_artifacts(result, paths, *, report_format="summary"):
+def save_result_artifacts(
+    result, paths, *, report_format="summary", report_writer=None
+):
     """Attempt all requested npz/json/svg exports; return saved paths and errors.
 
     Callers validate destinations first. Files are replaced atomically and
     independently; failure of one writer does not discard other diagnostics.
-    Plane and targets report formats preserve the existing CLI JSON schemas.
+    A caller sharing its report with another destination may supply its writer.
     """
     if report_format not in {"summary", "metadata", "plane"}:
         raise ValueError("unknown report format")
@@ -40,11 +40,11 @@ def save_result_artifacts(result, paths, *, report_format="summary"):
             data = result.metadata["plane_scan"]
         else:
             data = result.metadata
-        atomic_write_text(path, json.dumps(data, indent=2, allow_nan=False) + "\n")
+        atomic_write_json(path, data)
 
     writers = {
         "npz": result.save,
-        "json": save_report,
+        "json": save_report if report_writer is None else report_writer,
         "svg": lambda path: save_plane_svg(result, path),
     }
     saved, errors = {}, {}

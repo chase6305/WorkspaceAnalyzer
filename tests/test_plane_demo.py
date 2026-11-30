@@ -570,6 +570,57 @@ def test_plane_plot_preview_preserves_rare_outcomes_and_full_download(limit):
     assert plane_svg(result).count("<circle ") == 91
 
 
+@pytest.mark.parametrize("block_size", [1, 4, 11, 32])
+def test_preview_indices_preserve_category_ranks_across_blocks(monkeypatch, block_size):
+    import workspace_analyzer.plane_plot as plot
+
+    monkeypatch.setattr(plot, "_PREVIEW_BLOCK_SIZE", block_size)
+    # Group sizes tie. Stable allocation gives three places to each solved
+    # outcome and two to failures, including groups that span empty blocks.
+    categories = np.repeat([2, 1, 0], 9)
+    reached = categories != 2
+    # Older numeric quality flags may be true for an unreachable target.
+    quality = (categories != 1).astype(float)
+    indices = plot._preview_indices(reached, quality, np.uint64(8))
+    np.testing.assert_array_equal(indices, [0, 8, 9, 13, 17, 18, 22, 26])
+
+
+def test_plane_svg_streams_complete_rows_and_survives_late_failure(
+    monkeypatch, tmp_path, mounted_solver
+):
+    import xml.etree.ElementTree as ET
+
+    import workspace_analyzer.plane_plot as plot
+
+    result = analyze_plane(
+        mounted_solver,
+        PlaneConfig(plane="yz", resolution=4, frame_rpy=(0.1, -0.2, 0.3)),
+        ReachabilityConfig(restarts=1, rescue_restarts=0),
+    )
+    result.metadata["plane_scan"]["coordinate_frame"] = "测量 & TCP"
+    expected = plot.plane_svg(result)
+    monkeypatch.setattr(plot, "_SVG_CHUNK_SIZE", 3)
+    chunks = list(plot._plane_svg_chunks(result))
+    assert [s.count("<circle ") for s in chunks if "<circle " in s] == [3] * 5 + [1]
+    path = tmp_path / "export" / "plot.svg"
+    plot.save_plane_svg(result, path)
+    assert path.read_bytes() == expected.encode("utf-8")
+    circles = ET.fromstring(expected).findall(".//{*}circle")
+    assert [int(circle.get("data-target-index")) for circle in circles] == list(
+        range(16)
+    )
+
+    def interrupted(_result):
+        yield from chunks[:3]
+        raise OSError("interrupted after two batches")
+
+    monkeypatch.setattr(plot, "_plane_svg_chunks", interrupted)
+    with pytest.raises(OSError, match="two batches"):
+        plot.save_plane_svg(result, path)
+    assert path.read_bytes() == expected.encode("utf-8")
+    assert list(path.parent.iterdir()) == [path]
+
+
 def test_plane_plot_preview_validates_limit():
     from workspace_analyzer.plane_plot import _preview_indices
 
@@ -719,7 +770,9 @@ def test_plane_download_encodes_outside_lock_and_keeps_clicked_result(
     original = _complete_plane(viewer)
     entered, release = threading.Event(), threading.Event()
     downloads, errors, encoded = [], [], []
-    real_encoder = plane_view.plane_svg if extension == "svg" else AnalysisResult.save
+    real_encoder = (
+        plane_view._plane_svg_chunks if extension == "svg" else AnalysisResult.save
+    )
 
     def encode(result, *args, **kwargs):
         if extension == "npz" or kwargs.get("max_points") is None:
@@ -729,7 +782,7 @@ def test_plane_download_encodes_outside_lock_and_keeps_clicked_result(
         return real_encoder(result, *args, **kwargs)
 
     if extension == "svg":
-        monkeypatch.setattr(plane_view, "plane_svg", encode)
+        monkeypatch.setattr(plane_view, "_plane_svg_chunks", encode)
     else:
         monkeypatch.setattr(AnalysisResult, "save", encode)
     event = SimpleNamespace(
@@ -940,14 +993,14 @@ def test_plane_automatic_export_allows_close_and_retains_partial_files(
         plot=tmp_path / "plane.svg",
     )
     entered, release, closed = (threading.Event() for _ in range(3))
-    real_write = result_export.atomic_write_text
+    real_write = result_export.atomic_write_json
 
     def write(path, content):
         entered.set()
         assert release.wait(5)
         return real_write(path, content)
 
-    monkeypatch.setattr(result_export, "atomic_write_text", write)
+    monkeypatch.setattr(result_export, "atomic_write_json", write)
 
     def close():
         viewer.close()
